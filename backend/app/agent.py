@@ -1,17 +1,13 @@
 from pydantic import BaseModel, Field
-from typing import TypedDict, Annotated, List
+from typing import TypedDict, List
 from langchain_core.messages import BaseMessage
 from langchain_core.prompts import ChatPromptTemplate
-from langchain.agents import AgentExecutor, create_tool_calling_agent
-from langchain.tools import tool
+
 from langchain_openai import ChatOpenAI
 from db import create_tables, SessionLocal, Invoice as InvoiceDB
 from langgraph.graph import StateGraph, START, END
-from langgraph.prebuilt import ToolNode
 import os
 from dotenv import load_dotenv
-from PIL import Image
-from io import BytesIO
 
 load_dotenv()
 
@@ -32,10 +28,12 @@ class Invoice(BaseModel):
 class AgentState(TypedDict):
     """Represents the state of the agent, holding the invoice data and any intermediate results."""
     invoice: Invoice
-    #TODO: Add more fields
+    validation_result: dict
+    is_duplicate: bool
+    error: str
 
 
-def extract_invoice_data(state: AgentState):
+def extract_invoice_data(state: AgentState) -> dict:
     """
     Extracts invoice data from an image or URL.
 
@@ -64,9 +62,19 @@ def extract_invoice_data(state: AgentState):
     )
     return {"invoice": invoice}
 
-@tool
-def validate_invoice_data(invoice: Invoice) -> dict:
-    """Validates the extracted invoice data."""
+
+def validate_invoice_data(state: AgentState) -> dict:
+    """
+    Validates the extracted invoice data.
+    
+    Args:
+        invoice (Invoice): The extracted invoice data.
+    
+    Returns:
+        dict: A status message indicating success or failure.
+    """
+    print("---VALIDATING INVOICE DATA---")
+    invoice = state["invoice"]
     subtotal = sum(item["total"] for item in invoice.line_items)
     if subtotal != invoice.subtotal:
         return {"error": "Subtotal does not match the sum of the line items."}
@@ -76,28 +84,50 @@ def validate_invoice_data(invoice: Invoice) -> dict:
     total = invoice.subtotal + invoice.tax
     if total != invoice.total:
         return {"error": "Total does not match the sum of the subtotal and tax."}
-    return {"status": "success"}
+    print("Invoice data is valid.")
+    return {"validation_result": {"status": "success"}}
 
-@tool
-def verify_duplicate_invoice(invoice_number: str) -> bool:
-    """Verifies if an invoice with the same number already exists in the database."""
+
+def verify_duplicate_invoice(state: AgentState) -> bool:
+    """
+    Verifies if an invoice with the same number already exists in the database.
+    
+    Args:
+        invoice_number (str): The invoice number to check.
+        
+    Returns:
+        bool: True if a duplicate exists, False otherwise.
+    """
+    print("---VERIFYING DUPLICATE INVOICE---")
+    invoice_number = state["invoice"].invoice_number
     db = SessionLocal()
     try:
         existing_invoice = db.query(InvoiceDB).filter(InvoiceDB.invoice_number == invoice_number).first()
-        return existing_invoice is not None
+        print("Invoice is duplicate:", existing_invoice is not None)
+        return {"is_duplicate": existing_invoice is not None}
     finally:
         db.close()
 
-@tool
-def save_invoice_to_db(invoice: Invoice) -> dict:
-    """Saves the validated invoice data to the database."""
+
+def save_invoice_to_db(state: AgentState) -> dict:
+    """
+    Saves the validated invoice data to the database.
+    
+    Args:
+        invoice (Invoice): The validated invoice data.
+    
+    Returns:
+        dict: A status message indicating success or failure.
+    """
+    print("---SAVING INVOICE TO DATABASE---")
+    invoice = state["invoice"]
     db = SessionLocal()
     try:
-        db_invoice = InvoiceDB(**invoice.dict())
+        db_invoice = InvoiceDB(**invoice.model_dump())
         db.add(db_invoice)
         db.commit()
         db.refresh(db_invoice)
-        return {"status": "success"}
+        return {}
     finally:
         db.close()
 
@@ -109,14 +139,85 @@ def handle_error(state: AgentState):
     Args:
         state (AgentState): The current state of the agent.
     """
-    error = state["error"]
+    print("---HANDLING ERROR---")
+    error = state.get("error", "Unknown error")
     print(f"Error: {error}")
     return {}
 
 
-tools = [validate_invoice_data, verify_duplicate_invoice, save_invoice_to_db]
+def decide_after_validation(state: AgentState) -> str:
+    """
+    Decides the next step after validation based on the validation result.
 
-# We need a model that can call tools
+    Args:
+        state (AgentState): The current state of the agent.
+
+    Returns:
+        str: The next node to transition to.
+    """
+    validation_result = state.get("validation_result", {})
+    if validation_result.get("status") == "success":
+        return "verify_duplicate_invoice"
+    else:
+        return "handle_error"
+
+
+def decide_after_duplicate_check(state: AgentState) -> str:
+    """
+    Decides the next step after duplicate check based on whether a duplicate was found.
+
+    Args:
+        state (AgentState): The current state of the agent.
+
+    Returns:
+        str: The next node to transition to.
+    """
+    is_duplicate = state.get("is_duplicate", None)
+    if is_duplicate:
+        return END
+    else:
+        return "save_invoice_to_db"
+
+
+workflow = StateGraph(AgentState)
+workflow.add_node("extract_invoice_data", extract_invoice_data)
+workflow.add_node("validate_invoice_data", validate_invoice_data)
+workflow.add_node("verify_duplicate_invoice", verify_duplicate_invoice)
+workflow.add_node("save_invoice_to_db", save_invoice_to_db)
+workflow.add_node("handle_error", handle_error)
+
+workflow.add_edge(START, "extract_invoice_data")
+workflow.add_edge("extract_invoice_data", "validate_invoice_data")
+
+workflow.add_conditional_edges(
+    "validate_invoice_data",
+    decide_after_validation,
+    {
+        "handle_error": "handle_error",
+        "verify_duplicate_invoice": "verify_duplicate_invoice"
+    }
+)
+
+workflow.add_conditional_edges(
+    "verify_duplicate_invoice",
+    decide_after_duplicate_check,
+    {
+        END: END,
+        "save_invoice_to_db": "save_invoice_to_db"
+    }
+)
+
+workflow.add_edge("save_invoice_to_db", END)
+workflow.add_edge("handle_error", END)
+
+app = workflow.compile()
+
+try:
+    app.get_graph().print_ascii()
+except Exception as e:
+    print("Could not print graph:", e)
+
+
 llm = ChatOpenAI(
     model="nvidia/nemotron-nano-12b-v2-vl:free",
     temperature=0,
@@ -153,20 +254,13 @@ You have access to the following tools:
 Use the tools as needed to complete your task.
 """)
 
-agent = create_tool_calling_agent(llm, tools, prompt)
-
-agent_executor = AgentExecutor(agent=agent, tools=tools, verbose=True)
-
-workflow = StateGraph(AgentState)
-
-img = BytesIO(agent.get_graph().draw_mermaid_png())
-img = Image.open(img)
-img.show()
-
 if __name__ == "__main__":
     if not os.getenv("OPENROUTER_API_KEY") or not os.getenv("OPENROUTER_API_BASE"):
         raise ValueError("OPENAI_API_KEY and OPENAI_API_BASE environment variables must be set.")
     
     create_tables()
+
+    inputs = {}
+    app.invoke(inputs)
     
     image_path = "invoice.jpg"
