@@ -18,15 +18,15 @@ class Invoice(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     invoice_number = Column(String, unique=True, index=True)
-    invoice_date = Column(String)
-    vendor_name = Column(String)
-    vendor_address = Column(String)
-    customer_name = Column(String)
-    customer_address = Column(String)
+    date_of_issue = Column(String)
+    seller_name = Column(String)
+    seller_address = Column(String)
+    client_name = Column(String)
+    client_address = Column(String)
     line_items = Column(JSON)
-    subtotal = Column(Float)
-    tax = Column(Float)
-    total = Column(Float)
+    net_worth = Column(Float)
+    vat = Column(Float)
+    gross_worth = Column(Float)
 
 def create_tables():
     Base.metadata.create_all(bind=engine)

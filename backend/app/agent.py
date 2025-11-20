@@ -1,28 +1,27 @@
 from pydantic import BaseModel, Field
 from typing import TypedDict, List
-from langchain_core.messages import BaseMessage
-from langchain_core.prompts import ChatPromptTemplate
-
 from langchain_openai import ChatOpenAI
 from db import create_tables, SessionLocal, Invoice as InvoiceDB
 from langgraph.graph import StateGraph, START, END
 import os
 from dotenv import load_dotenv
+import base64
+import json
 
 load_dotenv()
 
 class Invoice(BaseModel):
     """Represents a single invoice with its extracted data."""
     invoice_number: str = Field(..., description="The unique identifier for the invoice.")
-    invoice_date: str = Field(..., description="The date the invoice was issued.")
-    vendor_name: str = Field(..., description="The name of the vendor or company that issued the invoice.")
-    vendor_address: str = Field(..., description="The address of the vendor.")
-    customer_name: str = Field(..., description="The name of the customer or company the invoice is for.")
-    customer_address: str = Field(..., description="The address of the customer.")
+    date_of_issue: str = Field(..., description="The date the invoice was issued.")
+    seller_name: str = Field(..., description="The name of the seller or company that issued the invoice.")
+    seller_address: str = Field(..., description="The address of the seller.")
+    client_name: str = Field(..., description="The name of the client or company the invoice is for.")
+    client_address: str = Field(..., description="The address of the client.")
     line_items: List[dict] = Field(..., description="A list of line items, each with a description, quantity, unit price, and total.")
-    subtotal: float = Field(..., description="The subtotal of the invoice before taxes and discounts.")
-    tax: float = Field(..., description="The total tax amount.")
-    total: float = Field(..., description="The total amount of the invoice.")
+    net_worth: float = Field(..., description="The subtotal of the invoice before taxes and discounts.")
+    vat: float = Field(..., description="The total tax amount.")
+    gross_worth: float = Field(..., description="The total amount of the invoice.")
 
 
 class AgentState(TypedDict):
@@ -31,11 +30,12 @@ class AgentState(TypedDict):
     validation_result: dict
     is_duplicate: bool
     error: str
+    image_path: str
 
 
 def extract_invoice_data(state: AgentState) -> dict:
     """
-    Extracts invoice data from an image or URL.
+    Uses the VLM model to read invoice image and extract structured data.
 
     Args:
         state (AgentState): The current state of the agent.
@@ -43,24 +43,46 @@ def extract_invoice_data(state: AgentState) -> dict:
     Returns:
         dict: The updated state with the extracted invoice data.
     """
-    # TODO: Implement the logic to call the multimodal model and extract the invoice data.
-    # For now, we'll just return a dummy invoice.
-    invoice = Invoice(
-        invoice_number="123",
-        invoice_date="2022-01-01",
-        vendor_name="Vendor",
-        vendor_address="123 Vendor St",
-        customer_name="Customer",
-        customer_address="456 Customer St",
-        line_items=[
-            {"description": "Item 1", "quantity": 1, "unit_price": 10, "total": 10},
-            {"description": "Item 2", "quantity": 2, "unit_price": 5, "total": 10},
-        ],
-        subtotal=20,
-        tax=2,
-        total=22,
-    )
-    return {"invoice": invoice}
+    
+    print("---EXTRACTING INVOICE DATA VIA VLM---")
+
+    image_path = state["image_path"]
+
+    if not image_path or not os.path.exists(image_path):
+        print("ERROR: IMG NOT FOUND")
+        return {"error": "Image file not found."}
+    
+    with open(image_path, "rb") as img:
+        b64_img = base64.b64encode(img.read()).decode()
+
+    messages = [
+        {
+            "role": "system",
+            "content": prompt
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:image/jpeg;base64,{b64_img}"
+                    }
+                }
+            ]
+        }
+    ]
+
+    response = vlm.invoke(messages)
+    raw = response.content
+
+    try:
+        data = json.loads(raw)
+        invoice = Invoice(**data)
+        return {"invoice": invoice}
+    except Exception as e:
+        print(raw)
+        return {"error": f"Invalid or malformed JSON: {e}\nModel output: {raw}"} 
 
 
 def validate_invoice_data(state: AgentState) -> dict:
@@ -75,14 +97,16 @@ def validate_invoice_data(state: AgentState) -> dict:
     """
     print("---VALIDATING INVOICE DATA---")
     invoice = state["invoice"]
-    subtotal = sum(item["total"] for item in invoice.line_items)
-    if subtotal != invoice.subtotal:
+    print(invoice)
+    net_worth = sum(item["net_worth"] for item in invoice.line_items)
+    if net_worth != invoice.net_worth:
         return {"error": "Subtotal does not match the sum of the line items."}
-    tax = invoice.subtotal * 0.1  # Assuming a 10% tax rate for now
-    if tax != invoice.tax:
+    vat = round(invoice.net_worth * 0.1, 2)
+    print(vat, invoice.vat)
+    if vat != invoice.vat:
         return {"error": "Tax does not match the expected tax."}
-    total = invoice.subtotal + invoice.tax
-    if total != invoice.total:
+    gross_worth = invoice.net_worth + invoice.vat
+    if gross_worth != invoice.gross_worth:
         return {"error": "Total does not match the sum of the subtotal and tax."}
     print("Invoice data is valid.")
     return {"validation_result": {"status": "success"}}
@@ -218,41 +242,50 @@ except Exception as e:
     print("Could not print graph:", e)
 
 
-llm = ChatOpenAI(
+vlm = ChatOpenAI(
     model="nvidia/nemotron-nano-12b-v2-vl:free",
     temperature=0,
     openai_api_base="https://openrouter.ai/api/v1",
     openai_api_key=os.getenv("OPENROUTER_API_KEY")
 )
 
-prompt = ChatPromptTemplate.from_template("""You are an invoice processing assistant.
-Your task is to extract invoice data as structured JSON from images or URLs.
-The JSON must conform to the following schema:
-```json{
-  "invoice_number": "string",
-  "invoice_date": "string",
-  "seller_name": "string",
-  "seller_address": "string",
-  "client_name": "string",
-  "client_address": "string",
-  "line_items": [
-    {
-    "description": "string",
-    "quantity": number,
-    "net_price": number,
-    "net_worth": number,
-    "VAT": number,
-    "gross_worth": number
-    }
-  ],
-  "subtotal": number,
-  "tax": number,
-  "total": number
-}```
-You have access to the following tools:
-{tools}
-Use the tools as needed to complete your task.
-""")
+prompt = """You are an invoice processing assistant.
+Your task is to extract invoice data as structured JSON from images.
+You MUST output ONLY a JSON object.
+You MUST use EXACTLY the following keys and NOTHING ELSE.
+Do NOT rename, rephrase, modify, translate, or invent any key.
+Do NOT output additional fields.
+Do NOT change casing.
+If a value cannot be determined, set it to null. Do NOT invent values.
+
+The JSON schema you MUST obey EXACTLY is:
+
+{
+"invoice_number": "string",
+"date_of_issue": "string",
+"seller_name": "string",
+"seller_address": "string",
+"client_name": "string",
+"client_address": "string",
+"line_items": [
+{
+"description": "string",
+"quantity": number,
+"net_price": number,
+"net_worth": number,
+"VAT": number,
+"gross_worth": number
+}
+],
+"net_worth": number,
+"vat": number,
+"gross_worth": number
+}
+
+ONLY read from the image the fields that are listed in the schema, DO NOT add extra keys or structures.
+
+Return ONLY valid JSON. Never wrap it in code fences, markdown, explanations, or comments.
+"""
 
 if __name__ == "__main__":
     if not os.getenv("OPENROUTER_API_KEY") or not os.getenv("OPENROUTER_API_BASE"):
@@ -260,7 +293,7 @@ if __name__ == "__main__":
     
     create_tables()
 
-    inputs = {}
-    app.invoke(inputs)
-    
     image_path = "invoice.jpg"
+
+    inputs = {"image_path": image_path}
+    app.invoke(inputs)
