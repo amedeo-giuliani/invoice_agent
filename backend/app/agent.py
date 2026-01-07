@@ -74,15 +74,13 @@ def extract_invoice_data(state: AgentState) -> dict:
     ]
 
     response = vlm.invoke(messages)
-    raw = response.content
 
     try:
-        data = json.loads(raw)
-        invoice = Invoice(**data)
-        return {"invoice": invoice}
+
+        return {"invoice": response}
     except Exception as e:
-        print(raw)
-        return {"error": f"Invalid or malformed JSON: {e}\nModel output: {raw}"} 
+        print(response)
+        return {"error": f"Invalid or malformed JSON: {e}\nModel output: {response}"} 
 
 
 def validate_invoice_data(state: AgentState) -> dict:
@@ -249,42 +247,11 @@ vlm = ChatOpenAI(
     openai_api_key=os.getenv("OPENROUTER_API_KEY")
 )
 
+vlm = vlm.with_structured_output(Invoice)
+
 prompt = """You are an invoice processing assistant.
 Your task is to extract invoice data as structured JSON from images.
-You MUST output ONLY a JSON object.
-You MUST use EXACTLY the following keys and NOTHING ELSE.
-Do NOT rename, rephrase, modify, translate, or invent any key.
-Do NOT output additional fields.
-Do NOT change casing.
-If a value cannot be determined, set it to null. Do NOT invent values.
-
-The JSON schema you MUST obey EXACTLY is:
-
-{
-"invoice_number": "string",
-"date_of_issue": "string",
-"seller_name": "string",
-"seller_address": "string",
-"client_name": "string",
-"client_address": "string",
-"line_items": [
-{
-"description": "string",
-"quantity": number,
-"net_price": number,
-"net_worth": number,
-"VAT": number,
-"gross_worth": number
-}
-],
-"net_worth": number,
-"vat": number,
-"gross_worth": number
-}
-
-ONLY read from the image the fields that are listed in the schema, DO NOT add extra keys or structures.
-
-Return ONLY valid JSON. Never wrap it in code fences, markdown, explanations, or comments.
+Return only the requested JSON object without any additional text or formatting.
 """
 
 if __name__ == "__main__":
